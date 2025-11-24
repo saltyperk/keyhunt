@@ -3,12 +3,13 @@
 #include <string.h>
 #include <pthread.h>
 #include <time.h>
-#include <openssl/ec.h>
+#include <openssl/evp.h>
 #include <openssl/bn.h>
 #include <openssl/sha.h>
-#include <openssl/ripemd.h>
+#include <openssl/ec.h>
 #include <openssl/obj_mac.h>
-#include <openssl/evp.h>
+#include <openssl/param_build.h>
+#include <openssl/core_names.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -23,12 +24,48 @@ BIGNUM *range_per_thread;
 int num_threads;
 time_t start_time;
 
+// secp256k1 curve parameters
+static BIGNUM *curve_p = NULL;
+static BIGNUM *curve_a = NULL;
+static BIGNUM *curve_b = NULL;
+static BIGNUM *curve_n = NULL;
+static BIGNUM *curve_Gx = NULL;
+static BIGNUM *curve_Gy = NULL;
+
 // Structure to pass data to threads
 typedef struct {
     int thread_id;
     BIGNUM *start;
     BIGNUM *end;
 } ThreadData;
+
+// Initialize secp256k1 curve parameters
+void init_curve_params(void) {
+    curve_p = BN_new();
+    curve_a = BN_new();
+    curve_b = BN_new();
+    curve_n = BN_new();
+    curve_Gx = BN_new();
+    curve_Gy = BN_new();
+    
+    // secp256k1 parameters
+    BN_hex2bn(&curve_p, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2F");
+    BN_hex2bn(&curve_a, "0");
+    BN_hex2bn(&curve_b, "7");
+    BN_hex2bn(&curve_n, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141");
+    BN_hex2bn(&curve_Gx, "79BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798");
+    BN_hex2bn(&curve_Gy, "483ADA7726A3C4655DA4FBFC0E1108A8FD17B448A68554199C47D08FFB10D4B8");
+}
+
+// Free curve parameters
+void free_curve_params(void) {
+    BN_free(curve_p);
+    BN_free(curve_a);
+    BN_free(curve_b);
+    BN_free(curve_n);
+    BN_free(curve_Gx);
+    BN_free(curve_Gy);
+}
 
 // Convert binary to hex string
 void bin_to_hex(const unsigned char *bin, int len, char *hex) {
@@ -38,22 +75,62 @@ void bin_to_hex(const unsigned char *bin, int len, char *hex) {
     hex[len * 2] = '\0';
 }
 
+// Compute RIPEMD160 using EVP (OpenSSL 3.0 compatible)
+int compute_ripemd160(const unsigned char *data, size_t len, unsigned char *out) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) return 0;
+    
+    EVP_MD *md = EVP_MD_fetch(NULL, "RIPEMD160", NULL);
+    if (!md) {
+        EVP_MD_CTX_free(ctx);
+        return 0;
+    }
+    
+    unsigned int out_len;
+    int result = EVP_DigestInit_ex(ctx, md, NULL) &&
+                 EVP_DigestUpdate(ctx, data, len) &&
+                 EVP_DigestFinal_ex(ctx, out, &out_len);
+    
+    EVP_MD_free(md);
+    EVP_MD_CTX_free(ctx);
+    
+    return result;
+}
+
+// Compute SHA256
+int compute_sha256(const unsigned char *data, size_t len, unsigned char *out) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) return 0;
+    
+    unsigned int out_len;
+    int result = EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) &&
+                 EVP_DigestUpdate(ctx, data, len) &&
+                 EVP_DigestFinal_ex(ctx, out, &out_len);
+    
+    EVP_MD_CTX_free(ctx);
+    return result;
+}
+
 // Compute HASH160 (RIPEMD160(SHA256(pubkey)))
-void compute_hash160(const unsigned char *pubkey, int pubkey_len, unsigned char *hash160) {
-    unsigned char sha256_hash[SHA256_DIGEST_LENGTH];
+int compute_hash160(const unsigned char *pubkey, int pubkey_len, unsigned char *hash160) {
+    unsigned char sha256_hash[32];
     
-    // SHA256
-    SHA256(pubkey, pubkey_len, sha256_hash);
+    if (!compute_sha256(pubkey, pubkey_len, sha256_hash)) {
+        return 0;
+    }
     
-    // RIPEMD160
-    RIPEMD160(sha256_hash, SHA256_DIGEST_LENGTH, hash160);
+    if (!compute_ripemd160(sha256_hash, 32, hash160)) {
+        return 0;
+    }
+    
+    return 1;
 }
 
 // Convert Hash160 to Bitcoin address (Base58Check)
 void hash160_to_address(const unsigned char *hash160, char *address) {
     unsigned char versioned[21];
-    unsigned char checksum_full[SHA256_DIGEST_LENGTH];
-    unsigned char checksum_hash[SHA256_DIGEST_LENGTH];
+    unsigned char checksum_full[32];
+    unsigned char checksum_hash[32];
     unsigned char binary[25];
     
     // Add version byte (0x00 for mainnet)
@@ -61,8 +138,8 @@ void hash160_to_address(const unsigned char *hash160, char *address) {
     memcpy(versioned + 1, hash160, 20);
     
     // Double SHA256 for checksum
-    SHA256(versioned, 21, checksum_full);
-    SHA256(checksum_full, SHA256_DIGEST_LENGTH, checksum_hash);
+    compute_sha256(versioned, 21, checksum_full);
+    compute_sha256(checksum_full, 32, checksum_hash);
     
     // Combine versioned hash and checksum
     memcpy(binary, versioned, 21);
@@ -109,33 +186,134 @@ void hash160_to_address(const unsigned char *hash160, char *address) {
     BN_CTX_free(ctx);
 }
 
-// Generate public key from private key
-int get_public_key(const BIGNUM *private_key, unsigned char *pubkey_compressed, int *pubkey_len) {
-    EC_KEY *key = EC_KEY_new_by_curve_name(NID_secp256k1);
-    if (!key) return 0;
-    
-    const EC_GROUP *group = EC_KEY_get0_group(key);
-    EC_POINT *pub = EC_POINT_new(group);
+// Point multiplication on secp256k1
+// Returns compressed public key (33 bytes)
+int point_multiply(const BIGNUM *privkey, unsigned char *pubkey_out, int *pubkey_len) {
     BN_CTX *ctx = BN_CTX_new();
+    if (!ctx) return 0;
     
-    // Generate public key point
-    if (!EC_POINT_mul(group, pub, private_key, NULL, NULL, ctx)) {
-        EC_POINT_free(pub);
-        EC_KEY_free(key);
+    BN_CTX_start(ctx);
+    
+    // Result point coordinates
+    BIGNUM *Rx = BN_CTX_get(ctx);
+    BIGNUM *Ry = BN_CTX_get(ctx);
+    
+    // Current point (starts as G)
+    BIGNUM *Px = BN_CTX_get(ctx);
+    BIGNUM *Py = BN_CTX_get(ctx);
+    
+    // Temp variables
+    BIGNUM *temp1 = BN_CTX_get(ctx);
+    BIGNUM *temp2 = BN_CTX_get(ctx);
+    BIGNUM *lambda = BN_CTX_get(ctx);
+    BIGNUM *newX = BN_CTX_get(ctx);
+    BIGNUM *newY = BN_CTX_get(ctx);
+    BIGNUM *two = BN_CTX_get(ctx);
+    BIGNUM *three = BN_CTX_get(ctx);
+    
+    if (!three) {
+        BN_CTX_end(ctx);
         BN_CTX_free(ctx);
         return 0;
     }
     
-    // Get compressed public key
-    EC_KEY_set_public_key(key, pub);
-    EC_KEY_set_conv_form(key, POINT_CONVERSION_COMPRESSED);
+    BN_set_word(two, 2);
+    BN_set_word(three, 3);
     
-    *pubkey_len = i2o_ECPublicKey(key, NULL);
-    unsigned char *pubkey_ptr = pubkey_compressed;
-    i2o_ECPublicKey(key, &pubkey_ptr);
+    // Initialize result to "point at infinity" (represented by 0,0)
+    BN_zero(Rx);
+    BN_zero(Ry);
     
-    EC_POINT_free(pub);
-    EC_KEY_free(key);
+    // Current point = Generator
+    BN_copy(Px, curve_Gx);
+    BN_copy(Py, curve_Gy);
+    
+    int first_add = 1;
+    
+    // Double-and-add algorithm
+    int num_bits = BN_num_bits(privkey);
+    
+    for (int i = 0; i < num_bits; i++) {
+        if (BN_is_bit_set(privkey, i)) {
+            if (first_add) {
+                // R = P
+                BN_copy(Rx, Px);
+                BN_copy(Ry, Py);
+                first_add = 0;
+            } else {
+                // Point addition: R = R + P
+                if (BN_cmp(Rx, Px) == 0 && BN_cmp(Ry, Py) == 0) {
+                    // Point doubling
+                    // lambda = (3 * Rx^2 + a) / (2 * Ry) mod p
+                    BN_mod_sqr(temp1, Rx, curve_p, ctx);
+                    BN_mod_mul(temp1, temp1, three, curve_p, ctx);
+                    BN_mod_add(temp1, temp1, curve_a, curve_p, ctx);
+                    
+                    BN_mod_mul(temp2, two, Ry, curve_p, ctx);
+                    BN_mod_inverse(temp2, temp2, curve_p, ctx);
+                    BN_mod_mul(lambda, temp1, temp2, curve_p, ctx);
+                } else {
+                    // lambda = (Py - Ry) / (Px - Rx) mod p
+                    BN_mod_sub(temp1, Py, Ry, curve_p, ctx);
+                    BN_mod_sub(temp2, Px, Rx, curve_p, ctx);
+                    BN_mod_inverse(temp2, temp2, curve_p, ctx);
+                    BN_mod_mul(lambda, temp1, temp2, curve_p, ctx);
+                }
+                
+                // newX = lambda^2 - Rx - Px mod p
+                BN_mod_sqr(newX, lambda, curve_p, ctx);
+                BN_mod_sub(newX, newX, Rx, curve_p, ctx);
+                BN_mod_sub(newX, newX, Px, curve_p, ctx);
+                
+                // newY = lambda * (Rx - newX) - Ry mod p
+                BN_mod_sub(temp1, Rx, newX, curve_p, ctx);
+                BN_mod_mul(newY, lambda, temp1, curve_p, ctx);
+                BN_mod_sub(newY, newY, Ry, curve_p, ctx);
+                
+                BN_copy(Rx, newX);
+                BN_copy(Ry, newY);
+            }
+        }
+        
+        // Point doubling: P = 2*P
+        if (i < num_bits - 1) {
+            // lambda = (3 * Px^2 + a) / (2 * Py) mod p
+            BN_mod_sqr(temp1, Px, curve_p, ctx);
+            BN_mod_mul(temp1, temp1, three, curve_p, ctx);
+            BN_mod_add(temp1, temp1, curve_a, curve_p, ctx);
+            
+            BN_mod_mul(temp2, two, Py, curve_p, ctx);
+            BN_mod_inverse(temp2, temp2, curve_p, ctx);
+            BN_mod_mul(lambda, temp1, temp2, curve_p, ctx);
+            
+            // newX = lambda^2 - 2*Px mod p
+            BN_mod_sqr(newX, lambda, curve_p, ctx);
+            BN_mod_sub(newX, newX, Px, curve_p, ctx);
+            BN_mod_sub(newX, newX, Px, curve_p, ctx);
+            
+            // newY = lambda * (Px - newX) - Py mod p
+            BN_mod_sub(temp1, Px, newX, curve_p, ctx);
+            BN_mod_mul(newY, lambda, temp1, curve_p, ctx);
+            BN_mod_sub(newY, newY, Py, curve_p, ctx);
+            
+            BN_copy(Px, newX);
+            BN_copy(Py, newY);
+        }
+    }
+    
+    // Create compressed public key
+    // Format: 0x02 + X (if Y is even) or 0x03 + X (if Y is odd)
+    unsigned char x_bytes[32];
+    memset(x_bytes, 0, 32);
+    
+    int x_len = BN_num_bytes(Rx);
+    BN_bn2bin(Rx, x_bytes + (32 - x_len));
+    
+    pubkey_out[0] = BN_is_odd(Ry) ? 0x03 : 0x02;
+    memcpy(pubkey_out + 1, x_bytes, 32);
+    *pubkey_len = 33;
+    
+    BN_CTX_end(ctx);
     BN_CTX_free(ctx);
     
     return 1;
@@ -148,66 +326,55 @@ void *search_thread(void *arg) {
     BIGNUM *current = BN_dup(data->start);
     BIGNUM *one = BN_new();
     BN_one(one);
-    BN_CTX *ctx = BN_CTX_new();
     
     unsigned char pubkey[65];
     int pubkey_len;
     unsigned char hash160[20];
     char hash160_hex[41];
-    char privkey_hex[65];
     char address[50];
     
     unsigned long long local_count = 0;
     
-    // Pre-compute EC group for faster operations
-    EC_KEY *key = EC_KEY_new_by_curve_name(NID_secp256k1);
-    const EC_GROUP *group = EC_KEY_get0_group(key);
-    EC_POINT *pub = EC_POINT_new(group);
-    EC_POINT *generator = EC_POINT_dup(EC_GROUP_get0_generator(group), group);
-    
     while (BN_cmp(current, data->end) <= 0 && !found) {
-        // Generate public key
-        if (EC_POINT_mul(group, pub, current, NULL, NULL, ctx)) {
-            // Get compressed public key
-            EC_KEY_set_public_key(key, pub);
-            EC_KEY_set_conv_form(key, POINT_CONVERSION_COMPRESSED);
-            
-            pubkey_len = i2o_ECPublicKey(key, NULL);
-            unsigned char *pubkey_ptr = pubkey;
-            i2o_ECPublicKey(key, &pubkey_ptr);
-            
+        // Generate public key using our implementation
+        if (point_multiply(current, pubkey, &pubkey_len)) {
             // Compute hash160
-            compute_hash160(pubkey, pubkey_len, hash160);
-            bin_to_hex(hash160, 20, hash160_hex);
-            
-            // Check if matches target
-            if (strcasecmp(hash160_hex, target_hash160) == 0) {
-                found = 1;
+            if (compute_hash160(pubkey, pubkey_len, hash160)) {
+                bin_to_hex(hash160, 20, hash160_hex);
                 
-                // Get private key hex
-                char *pk_hex = BN_bn2hex(current);
-                hash160_to_address(hash160, address);
-                
-                printf("\n");
-                printf("==================== FOUND ====================\n");
-                printf("Private Key: %s\n", pk_hex);
-                printf("Hash160:     %s\n", hash160_hex);
-                printf("Address:     %s\n", address);
-                printf("Thread:      %d\n", data->thread_id);
-                printf("===============================================\n");
-                
-                // Save to file
-                FILE *f = fopen("found_keys.txt", "a");
-                if (f) {
-                    fprintf(f, "Private Key: %s\n", pk_hex);
-                    fprintf(f, "Hash160: %s\n", hash160_hex);
-                    fprintf(f, "Address: %s\n", address);
-                    fprintf(f, "---\n");
-                    fclose(f);
+                // Check if matches target
+                if (strcasecmp(hash160_hex, target_hash160) == 0) {
+                    found = 1;
+                    
+                    // Get private key hex
+                    char *pk_hex = BN_bn2hex(current);
+                    hash160_to_address(hash160, address);
+                    
+                    printf("\n");
+                    printf("============================================\n");
+                    printf("              KEY FOUND!\n");
+                    printf("============================================\n");
+                    printf("Private Key : %s\n", pk_hex);
+                    printf("Hash160     : %s\n", hash160_hex);
+                    printf("Address     : %s\n", address);
+                    printf("Thread      : %d\n", data->thread_id);
+                    printf("============================================\n");
+                    
+                    // Save to file
+                    FILE *f = fopen("found_keys.txt", "a");
+                    if (f) {
+                        time_t now = time(NULL);
+                        fprintf(f, "Time: %s", ctime(&now));
+                        fprintf(f, "Private Key: %s\n", pk_hex);
+                        fprintf(f, "Hash160: %s\n", hash160_hex);
+                        fprintf(f, "Address: %s\n", address);
+                        fprintf(f, "---\n");
+                        fclose(f);
+                    }
+                    
+                    OPENSSL_free(pk_hex);
+                    break;
                 }
-                
-                OPENSSL_free(pk_hex);
-                break;
             }
         }
         
@@ -215,32 +382,30 @@ void *search_thread(void *arg) {
         local_count++;
         
         // Update global counter periodically
-        if (local_count % 1000 == 0) {
+        if (local_count % 500 == 0) {
             pthread_mutex_lock(&lock);
-            total_keys += 1000;
+            total_keys += 500;
             pthread_mutex_unlock(&lock);
         }
     }
     
     // Add remaining count
     pthread_mutex_lock(&lock);
-    total_keys += local_count % 1000;
+    total_keys += local_count % 500;
     pthread_mutex_unlock(&lock);
     
-    EC_POINT_free(pub);
-    EC_POINT_free(generator);
-    EC_KEY_free(key);
     BN_free(current);
     BN_free(one);
-    BN_CTX_free(ctx);
     
     return NULL;
 }
 
 // Status display thread
 void *status_thread(void *arg) {
+    (void)arg;
+    
     while (!found) {
-        sleep(5);
+        sleep(3);
         
         pthread_mutex_lock(&lock);
         unsigned long long keys = total_keys;
@@ -250,7 +415,7 @@ void *status_thread(void *arg) {
         double elapsed = difftime(now, start_time);
         double speed = (elapsed > 0) ? keys / elapsed : 0;
         
-        printf("\r[Status] Keys: %llu | Speed: %.2f keys/sec | Time: %.0fs    ", 
+        printf("\r[+] Checked: %llu | Speed: %.0f keys/s | Time: %.0fs      ", 
                keys, speed, elapsed);
         fflush(stdout);
     }
@@ -292,12 +457,6 @@ int address_to_hash160(const char *address, char *hash160_hex) {
     
     BN_bn2bin(bn, binary + (25 - len));
     
-    // Count leading '1's in address (they represent leading zero bytes)
-    int leading_zeros = 0;
-    for (int i = 0; address[i] == '1'; i++) {
-        leading_zeros++;
-    }
-    
     // Extract hash160 (skip version byte, take next 20 bytes)
     bin_to_hex(binary + 1, 20, hash160_hex);
     
@@ -309,63 +468,88 @@ int address_to_hash160(const char *address, char *hash160_hex) {
     return 1;
 }
 
-void print_banner() {
+void print_banner(void) {
     printf("\n");
-    printf("╔════════════════════════════════════════════╗\n");
-    printf("║     Bitcoin Key Hunter for Termux         ║\n");
-    printf("║           Fast Multi-threaded             ║\n");
-    printf("╚════════════════════════════════════════════╝\n");
+    printf("  ____  _ _      _  __          _   _             _\n");
+    printf(" | __ )(_) |_   | |/ /___ _   _| | | |_   _ _ __ | |_ ___ _ __\n");
+    printf(" |  _ \\| | __|  | ' // _ \\ | | | |_| | | | | '_ \\| __/ _ \\ '__|\n");
+    printf(" | |_) | | |_   | . \\  __/ |_| |  _  | |_| | | | | ||  __/ |\n");
+    printf(" |____/|_|\\__|  |_|\\_\\___|\\__, |_| |_|\\__,_|_| |_|\\__\\___|_|\n");
+    printf("                          |___/\n");
+    printf("             Bitcoin Private Key Hunter for Termux\n");
+    printf("                   OpenSSL 3.0 Compatible\n");
     printf("\n");
 }
 
 int main(int argc, char *argv[]) {
+    (void)argc;
+    (void)argv;
+    
     print_banner();
     
     char start_hex[65], end_hex[65], target_input[100];
     
     // Get input from user
-    printf("Enter range START (hex): ");
-    scanf("%64s", start_hex);
+    printf("[?] Enter range START (hex): ");
+    if (scanf("%64s", start_hex) != 1) {
+        printf("Error reading input\n");
+        return 1;
+    }
     
-    printf("Enter range END (hex): ");
-    scanf("%64s", end_hex);
+    printf("[?] Enter range END (hex): ");
+    if (scanf("%64s", end_hex) != 1) {
+        printf("Error reading input\n");
+        return 1;
+    }
     
-    printf("Enter target (address or hash160): ");
-    scanf("%99s", target_input);
+    printf("[?] Enter target (address or hash160): ");
+    if (scanf("%99s", target_input) != 1) {
+        printf("Error reading input\n");
+        return 1;
+    }
     
-    printf("Enter number of threads: ");
-    scanf("%d", &num_threads);
+    printf("[?] Enter number of threads (1-8): ");
+    if (scanf("%d", &num_threads) != 1) {
+        printf("Error reading input\n");
+        return 1;
+    }
     
     if (num_threads < 1) num_threads = 1;
-    if (num_threads > 16) num_threads = 16;
+    if (num_threads > 8) num_threads = 8;
+    
+    // Initialize curve parameters
+    init_curve_params();
     
     // Parse target - check if it's an address or hash160
-    if (target_input[0] == '1' || target_input[0] == '3') {
+    if (strlen(target_input) < 40) {
         // It's an address, convert to hash160
         if (!address_to_hash160(target_input, target_hash160)) {
-            printf("Error: Invalid Bitcoin address\n");
+            printf("[!] Error: Invalid Bitcoin address\n");
+            free_curve_params();
             return 1;
         }
-        printf("\nConverted address to Hash160: %s\n", target_hash160);
+        printf("[+] Converted address to Hash160: %s\n", target_hash160);
     } else {
         // Assume it's already hash160
         strncpy(target_hash160, target_input, 40);
         target_hash160[40] = '\0';
     }
     
-    // Initialize OpenSSL
+    // Initialize range variables
     range_start = BN_new();
     range_end = BN_new();
     range_per_thread = BN_new();
     
     // Parse hex ranges
     if (!BN_hex2bn(&range_start, start_hex)) {
-        printf("Error: Invalid start range\n");
+        printf("[!] Error: Invalid start range\n");
+        free_curve_params();
         return 1;
     }
     
     if (!BN_hex2bn(&range_end, end_hex)) {
-        printf("Error: Invalid end range\n");
+        printf("[!] Error: Invalid end range\n");
+        free_curve_params();
         return 1;
     }
     
@@ -382,26 +566,33 @@ int main(int argc, char *argv[]) {
     // Print info
     char *start_str = BN_bn2hex(range_start);
     char *end_str = BN_bn2hex(range_end);
-    char *range_str = BN_bn2hex(total_range);
     
     printf("\n");
-    printf("Search Configuration:\n");
-    printf("  Start:    %s\n", start_str);
-    printf("  End:      %s\n", end_str);
-    printf("  Target:   %s\n", target_hash160);
-    printf("  Threads:  %d\n", num_threads);
+    printf("============================================\n");
+    printf("         Search Configuration\n");
+    printf("============================================\n");
+    printf("Start     : 0x%s\n", start_str);
+    printf("End       : 0x%s\n", end_str);
+    printf("Target    : %s\n", target_hash160);
+    printf("Threads   : %d\n", num_threads);
+    printf("============================================\n");
     printf("\n");
-    printf("Starting search...\n\n");
+    printf("[*] Starting search...\n\n");
     
     OPENSSL_free(start_str);
     OPENSSL_free(end_str);
-    OPENSSL_free(range_str);
     
     // Initialize mutex and threads
     pthread_mutex_init(&lock, NULL);
     
     pthread_t *threads = malloc(sizeof(pthread_t) * num_threads);
     ThreadData *thread_data = malloc(sizeof(ThreadData) * num_threads);
+    
+    if (!threads || !thread_data) {
+        printf("[!] Memory allocation failed\n");
+        free_curve_params();
+        return 1;
+    }
     
     start_time = time(NULL);
     
@@ -435,12 +626,18 @@ int main(int argc, char *argv[]) {
         pthread_join(threads[i], NULL);
     }
     
-    // Cancel status thread
+    // Stop status thread
     pthread_cancel(status_tid);
     
+    time_t end_time = time(NULL);
+    double total_time = difftime(end_time, start_time);
+    
     if (!found) {
-        printf("\n\nSearch completed. Key not found in range.\n");
+        printf("\n\n[!] Search completed. Key NOT found in range.\n");
     }
+    
+    printf("[*] Total time: %.0f seconds\n", total_time);
+    printf("[*] Total keys checked: %llu\n", total_keys);
     
     // Cleanup
     for (int i = 0; i < num_threads; i++) {
@@ -460,6 +657,7 @@ int main(int argc, char *argv[]) {
     BN_free(one);
     BN_CTX_free(ctx);
     
+    free_curve_params();
     pthread_mutex_destroy(&lock);
     
     return 0;
